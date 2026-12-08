@@ -72,6 +72,8 @@ local TRASH = {
 local wm = {
 	pool = {}, -- free line regions
 	piecePool = {}, -- free brush pieces (textures)
+	serial = 0, -- regions made so far (see Take)
+	topSerial = 0, -- the newest region in use
 	count = 0, -- line regions in use (= segments drawn on the map on show)
 	linesOf = setmetatable({}, { __mode = "k" }), -- stroke -> its line regions
 	history = {}, -- mapID -> stack of things done here: { add = strokes } or { remove = { {stroke, index} } }
@@ -184,16 +186,52 @@ local MAX_CURVE_PIECES = 8 -- per pair of points
 local MAX_PIECES = 12000 -- per map (the map is its own off-screen buffer, with its own limit)
 local LIVE_KEEP, LIVE_TAIL = 60, 20 -- a stroke being drawn redraws only its last points (see DrawLive)
 
+-- Draw order. Regions in one layer don't come out in the order a stroke list lays them out:
+-- the game keeps an order of its own, tied to the regions themselves (in game, strokes swapped
+-- every time the map's regions were handed round again; clearing and re-setting their textures
+-- made no difference).
+-- So the order is kept by never handing them round:
+--   - a stroke drawn again (a zoom, an undo elsewhere on the map) takes back its own regions,
+--     in the same order (wm.reuse);
+--   - a stroke drawn for the first time takes a free region only if it is newer than every
+--     region in use, else a new one, so it can't end up under the strokes before it;
+--   - when a map is drawn from scratch, the free regions are handed out oldest first.
+-- Regions are numbered as they are made (region.serial); wm.topSerial is the newest in use.
+
+local POOL_SLACK = 2000 -- free regions kept waiting before old ones are reused regardless
+
+local function Take(kind, pool, make)
+	local queue = wm.reuse and wm.reuse[kind]
+	local region
+	if queue and queue.at <= #queue then
+		region = queue[queue.at]
+		queue.at = queue.at + 1
+	else
+		region = pool[#pool]
+		if region and (region.serial > wm.topSerial or #pool > POOL_SLACK) then
+			pool[#pool] = nil
+		else
+			region = make()
+			wm.serial = wm.serial + 1
+			region.serial = wm.serial
+		end
+	end
+	if region.serial > wm.topSerial then wm.topSerial = region.serial end
+	return region
+end
+
+local function MakePiece()
+	local t = wm.layer:CreateTexture(nil, "ARTWORK")
+	if t.SetSnapToPixelGrid then t:SetSnapToPixelGrid(false) end
+	if t.SetTexelSnappingBias then t:SetTexelSnappingBias(0) end
+	t:SetTexture(BRUSH, "CLAMP", "CLAMP", "LINEAR") -- (every piece keeps the one texture)
+	t.piece = true
+	return t
+end
+
 local function AcquirePiece(sublevel)
 	if wm.count >= Budget() then return nil end
-	local t = table.remove(wm.piecePool)
-	if not t then
-		t = wm.layer:CreateTexture(nil, "ARTWORK")
-		if t.SetSnapToPixelGrid then t:SetSnapToPixelGrid(false) end
-		if t.SetTexelSnappingBias then t:SetTexelSnappingBias(0) end
-		t:SetTexture(BRUSH, "CLAMP", "CLAMP", "LINEAR")
-		t.piece = true
-	end
+	local t = Take("piece", wm.piecePool, MakePiece)
 	t:ClearVertexOffsets()
 	t:SetDrawLayer("ARTWORK", sublevel)
 	t.ink = sublevel > 0
@@ -384,14 +422,32 @@ local function DrawInk(stroke, W, H, first, last, capStart, capEnd, smooth)
 end
 
 -- Give back a stroke's pieces after the first `keep`.
+-- Take a stroke's regions after the first `keep` off it, to be taken back as it is drawn again
+-- (see Take). Whatever isn't taken back goes free with EndReuse.
 local function ReleaseFrom(stroke, keep)
 	local own = wm.linesOf[stroke]
 	if not own then return end
-	for i = #own, keep + 1, -1 do
-		own[i]:Hide()
-		table.insert(own[i].piece and wm.piecePool or wm.pool, own[i])
+	local reuse = { piece = { at = 1 }, line = { at = 1 }, marker = { at = 1 } }
+	for i = keep + 1, #own do
+		local r = own[i]
+		local q = r.piece and reuse.piece or reuse.line
+		q[#q + 1] = r
 		own[i] = nil
-		wm.count = wm.count - 1
+	end
+	wm.count = wm.count - (#reuse.piece + #reuse.line)
+	wm.reuse = reuse
+end
+
+local function EndReuse()
+	local reuse = wm.reuse
+	wm.reuse = nil
+	if not reuse then return end
+	for kind, pool in pairs({ piece = wm.piecePool, line = wm.pool, marker = wm.markerPool }) do
+		local q = reuse[kind]
+		for i = q.at, #q do
+			q[i]:Hide()
+			pool[#pool + 1] = q[i]
+		end
 	end
 end
 
@@ -408,19 +464,23 @@ local function DrawLive(stroke, W, H)
 		stroke.frozen, stroke.liveFrom = #wm.linesOf[stroke], upTo
 		from = upTo
 	end
-	return DrawInk(stroke, W, H, from, n, from == 1, true, false)
+	local ok = DrawInk(stroke, W, H, from, n, from == 1, true, false)
+	EndReuse()
+	return ok
 end
 
 --[[ Plain lines: how strokes are drawn where the brush isn't available ]]
 
+local function MakeLine()
+	local line = wm.layer:CreateLine(nil, "ARTWORK")
+	if line.SetSnapToPixelGrid then line:SetSnapToPixelGrid(false) end
+	if line.SetTexelSnappingBias then line:SetTexelSnappingBias(0) end
+	return line
+end
+
 local function AcquireLine()
 	if wm.count >= Budget() then return nil end
-	local line = table.remove(wm.pool)
-	if not line then
-		line = wm.layer:CreateLine(nil, "ARTWORK")
-		if line.SetSnapToPixelGrid then line:SetSnapToPixelGrid(false) end
-		if line.SetTexelSnappingBias then line:SetTexelSnappingBias(0) end
-	end
+	local line = Take("line", wm.pool, MakeLine)
 	line:Show()
 	wm.count = wm.count + 1
 	return line
@@ -430,7 +490,9 @@ local function DrawSegment(stroke, i, W, H)
 	local p = stroke.p
 	local line = AcquireLine()
 	if not line then return false end
-	line:SetColorTexture(stroke.r, stroke.g, stroke.b, stroke.a)
+	-- white, tinted: the eraser's highlight only changes the tint
+	line:SetColorTexture(1, 1, 1, 1)
+	line:SetVertexColor(stroke.r, stroke.g, stroke.b, stroke.a)
 	line:SetThickness(math.max(0.5, stroke.w * W))
 	line:SetStartPoint("TOPLEFT", wm.layer, p[i] * W, -p[i + 1] * H)
 	line:SetEndPoint("TOPLEFT", wm.layer, p[i + 2] * W, -p[i + 3] * H)
@@ -447,7 +509,7 @@ end
 local function DrawMarker(item, W, H)
 	local def = ArtPad.STAMPS[item.k]
 	if not def or wm.count >= Budget() then return end
-	local tex = table.remove(wm.markerPool) or wm.layer:CreateTexture(nil, "OVERLAY")
+	local tex = Take("marker", wm.markerPool, function() return wm.layer:CreateTexture(nil, "OVERLAY") end)
 	tex:SetTexture(def[1])
 	tex:SetTexCoord(def[2], def[3], def[4], def[5])
 	tex:SetVertexColor(1, 1, 1, 1)
@@ -496,15 +558,50 @@ function ArtPad:WorldMapRedraw(force)
 	local mapID = CurrentMap()
 	local W, H = CanvasSize()
 	if not force and mapID == wm.mapID and W == wm.drawnW and H == wm.drawnH then return end
-	for stroke in pairs(wm.linesOf) do ReleaseStroke(stroke) end
+	local strokes = mapID and Strokes(mapID)
+	local keep = mapID == wm.mapID and strokes and W > 0 and H > 0
+	local old = wm.linesOf
+	if keep then
+		-- the same map again: each stroke takes back its own regions (see Take)
+		wm.linesOf = setmetatable({}, { __mode = "k" })
+	else
+		for stroke in pairs(old) do ReleaseStroke(stroke) end
+		-- a new map: hand the free regions out oldest first
+		for _, pool in ipairs({ wm.piecePool, wm.pool, wm.markerPool }) do
+			table.sort(pool, function(a, b) return a.serial > b.serial end)
+		end
+	end
 	wm.count = 0
+	wm.topSerial = 0
 	wm.warnedFull = false
 	wm.hover = nil
 	wm.cursorDirty = true
-	wm.mapID, wm.drawnW, wm.drawnH = mapID, W, H
-	local strokes = mapID and Strokes(mapID)
-	if not strokes or W <= 0 or H <= 0 then return end
-	for _, stroke in ipairs(strokes) do DrawStroke(stroke, W, H) end
+	wm.mapID, wm.drawnW, wm.drawnH, wm.drawnUnit = mapID, W, H, UnitsPerPixel()
+	if strokes and W > 0 and H > 0 then
+		for _, stroke in ipairs(strokes) do
+			if keep and old[stroke] then
+				local reuse = { piece = { at = 1 }, line = { at = 1 }, marker = { at = 1 } }
+				for _, r in ipairs(old[stroke]) do
+					local q = stroke.k and reuse.marker or r.piece and reuse.piece or reuse.line
+					q[#q + 1] = r
+				end
+				old[stroke] = nil
+				wm.reuse = reuse
+			end
+			stroke.frozen, stroke.liveFrom = nil, nil
+			DrawStroke(stroke, W, H)
+			EndReuse()
+		end
+	end
+	if keep then
+		-- strokes that are gone (erased, undone) give their regions back
+		for stroke, own in pairs(old) do
+			for i = #own, 1, -1 do
+				own[i]:Hide()
+				table.insert(stroke.k and wm.markerPool or own[i].piece and wm.piecePool or wm.pool, own[i])
+			end
+		end
+	end
 end
 
 -- The eraser lights up the stroke it would remove, in whichever of white or dark red stands
@@ -524,10 +621,8 @@ local function Tint(stroke, lit)
 		end
 	end
 	for _, region in ipairs(wm.linesOf[stroke] or {}) do
-		if not region.piece then
-			region:SetColorTexture(r, g, b, a)
-		elseif region.ink then
-			region:SetVertexColor(r, g, b, a) -- (never SetColorTexture: every piece keeps the one texture)
+		if not region.piece or region.ink then
+			region:SetVertexColor(r, g, b, a) -- (a tint: every piece keeps the one texture)
 		end
 	end
 end
@@ -1161,25 +1256,37 @@ end
 local function ApplyCopy(catch, t, strokes)
 	local mapID = catch.mapID
 	local old = Strokes(mapID, true)
-	local new, seen = {}, {}
+	local inCopy = {}
 	for _, s in ipairs(strokes) do
-		if not seen[s.id] and not (old.gone and old.gone[s.id]) and not catch.removed[s.id] then
+		if not (old.gone and old.gone[s.id]) and not catch.removed[s.id] then inCopy[s.id] = s end
+	end
+	-- What we had stays in our order (people receive strokes in different orders: taking the
+	-- sender's would shuffle the map as it opens). Kept: what the copy has too, and what it
+	-- can't know yet - strokes nobody has been told about, the one under the pen, and whatever
+	-- arrived live while the copy was on its way. Anything else was erased elsewhere.
+	local new, seen = {}, {}
+	for _, s in ipairs(old) do
+		if s.id and not seen[s.id] and (inCopy[s.id] or s.u or s == wm.stroke or catch.added[s.id]) then
 			seen[s.id] = true
 			new[#new + 1] = s
 		end
 	end
-	-- kept from what we had: strokes nobody has been told about yet, the one under the pen,
-	-- and whatever arrived live while the copy was on its way
-	for _, s in ipairs(old) do
-		if s.id and not seen[s.id] and (s.u or s == wm.stroke or catch.added[s.id]) then
+	-- then, on top, what is new to us, in the copy's order
+	for _, s in ipairs(strokes) do
+		if inCopy[s.id] and not seen[s.id] then
 			seen[s.id] = true
 			new[#new + 1] = s
 		end
 	end
 	new.t = math.max(old.t or 0, t)
 	new.gone = old.gone
+	local same = #new == #old
+	for i = 1, #new do
+		if not same then break end
+		same = new[i] == old[i]
+	end
 	Drawings()[mapID] = new
-	if mapID == wm.mapID then
+	if mapID == wm.mapID and not same then
 		ArtPad:WorldMapRedraw(true)
 		ArtPad:WorldMapRefreshBar()
 	end
@@ -2360,10 +2467,15 @@ function ArtPad:SetupWorldMapDraw()
 			if wm.brush then
 				-- the soft edge and the curve's fineness follow the size on screen: draw again
 				-- once the zoom has settled
+				-- (only if the size on screen really changed: the map sets its zoom each time it opens)
 				wm.zoom = (wm.zoom or 0) + 1
 				local zoom = wm.zoom
 				C_Timer.After(0.2, function()
-					if wm.zoom == zoom and not wm.stroke then self:WorldMapRedraw(true) end
+					if wm.zoom ~= zoom or wm.stroke then return end
+					local unit = UnitsPerPixel()
+					if not wm.drawnUnit or math.abs(unit - wm.drawnUnit) > 0.005 * wm.drawnUnit then
+						self:WorldMapRedraw(true)
+					end
 				end)
 			end
 		end)

@@ -35,8 +35,21 @@ end
 
 function methods:GetObjectType() return self._kind end
 function methods:IsObjectType(t) return self._kind == t end
-function methods:CreateTexture() return new("Texture", self) end
-function methods:CreateLine() local l = new("Line", self); l._shown = true; return l end
+-- (_made: the order regions were made in, for tests about draw order)
+MADE_SERIAL = 0
+function methods:CreateTexture()
+	local t = new("Texture", self)
+	MADE_SERIAL = MADE_SERIAL + 1
+	t._made = MADE_SERIAL
+	return t
+end
+function methods:CreateLine()
+	local l = new("Line", self)
+	l._shown = true
+	MADE_SERIAL = MADE_SERIAL + 1
+	l._made = MADE_SERIAL
+	return l
+end
 function methods:CreateFontString(_, _, template)
 	local fs = new("FontString", self)
 	fs._hasFont = template ~= nil -- templates provide a font

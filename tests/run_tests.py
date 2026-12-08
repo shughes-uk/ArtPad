@@ -3448,6 +3448,109 @@ def test_world_map_dots():
     check(not any(".lua:" in m for m in a.chat() + b.chat()), "no errors")
 
 
+def test_world_map_copy_keeps_our_order():
+    """A copy of the map from someone whose strokes are in another order doesn't reshuffle ours."""
+    w = World()
+    a, b = w.add("Alice"), w.add("Bob")
+    settle(w)
+    for c in (a, b):
+        c.ex(MAP_SIG)
+    map_open(a)
+    map_open(b, tools=False)
+    w.pump(3)
+    for k in range(4):
+        map_drag(a, zig(0.05 * k))
+    w.pump(3)
+    order = lambda c: [c.ev(f"ArtPad_Settings.MapDrawings[37][{i}].id") for i in range(1, c.ev("#ArtPad_Settings.MapDrawings[37]") + 1)]
+    mine = order(a)
+    check(order(b) == mine, "Bob has the same strokes")
+    # Bob's list is in another order, newer, and has a stroke Alice hasn't seen
+    b.ex("local l = ArtPad_Settings.MapDrawings[37]; local r = {}; for i = #l, 1, -1 do r[#r + 1] = l[i] end; r.t = l.t + 100; ArtPad_Settings.MapDrawings[37] = r")
+    b.ex("table.insert(ArtPad_Settings.MapDrawings[37], 1, { id = 'bbbbbb.1', r = 1, g = 1, b = 1, a = 1, w = 0.004, p = { 0.1, 0.9, 0.2, 0.92, 0.3, 0.9 } })")
+    a.ex("ArtPad.worldMapDraw.asked = {}; WorldMapFrame:Hide(); WorldMapFrame:Show()")
+    w.pump(6)
+    after = order(a)
+    check(after[:len(mine)] == mine and after[-1] == "bbbbbb.1", f"Alice keeps her order and puts the new stroke on top ({after})")
+    # A copy with nothing new in it doesn't redraw the map
+    a.ex("REDRAWN = 0; local f = ArtPad.WorldMapRedraw; ArtPad.WorldMapRedraw = function(...) REDRAWN = REDRAWN + 1; return f(...) end")
+    b.ex("ArtPad_Settings.MapDrawings[37].t = ArtPad_Settings.MapDrawings[37].t + 100")
+    a.ex("ArtPad.worldMapDraw.asked = {}; ArtPad:WorldMapAsk()")
+    w.pump(6)
+    check(a.ev("REDRAWN") == 0 and order(a) == after, f"and a copy with nothing new in it changes nothing ({a.ev('REDRAWN')} redraws)")
+    check(not any(".lua:" in m for m in a.chat() + b.chat()), "no errors")
+
+
+def test_world_map_strokes_keep_their_regions():
+    """Whatever order the game draws regions in, opening the map can't change it: a stroke drawn
+    again takes back its own regions, and the map isn't drawn again unless its zoom changed."""
+    for brush in (True, False):
+        w = World()
+        a = w.add("Alice", login=False)
+        if brush:
+            a.ex("BRUSH_FOUND = true")
+        a.login()
+        settle(w)
+        a.ex(MAP_SIG)
+        a.ex("""
+            function REGIONS(id)   -- each stroke's regions, as a string
+                local out = {}
+                for i, s in ipairs(ArtPad_Settings.MapDrawings[id]) do
+                    local own = ArtPad.worldMapDraw.linesOf[s] or {}
+                    local ids = {}
+                    for _, r in ipairs(own) do ids[#ids + 1] = tostring(r) end
+                    out[i] = table.concat(ids, ",")
+                end
+                return table.concat(out, ";")
+            end
+            function MADE_IN_ORDER(id)   -- made in stroke order: later strokes have newer regions
+                local prev = -1
+                for _, s in ipairs(ArtPad_Settings.MapDrawings[id]) do
+                    local lo, hi = math.huge, -1
+                    for _, r in ipairs(ArtPad.worldMapDraw.linesOf[s] or {}) do
+                        lo, hi = math.min(lo, r._made), math.max(hi, r._made)
+                    end
+                    if hi >= 0 then
+                        if lo < prev then return false end
+                        prev = hi
+                    end
+                end
+                return true
+            end
+        """)
+        label = "brush" if brush else "plain lines"
+        map_open(a)
+        w.pump(3)
+        for k, col in enumerate(((0.9, 0.2, 0.2), (0.2, 0.8, 0.3), (0.2, 0.4, 1), (1, 0.8, 0.2))):
+            a.ex("ArtPad:SetColor(%f, %f, %f, 1)" % col)
+            map_drag(a, zig(0.05 * k))
+        first = a.ev("REGIONS(37)")
+        check(a.ev("MADE_IN_ORDER(37)"), f"{label}: strokes drawn one after another are in order")
+        # Opening and closing the map, as the game does it: a zoom is set each time it opens
+        for _ in range(4):
+            a.ex("WorldMapFrame:Hide(); WorldMapFrame:Show(); WorldMapFrame:OnCanvasScaleChanged()")
+            w.pump(0.5)
+            check(a.ev("REGIONS(37)") == first, f"{label}: opening the map leaves every stroke on the same regions")
+        # A real zoom, an undo elsewhere: drawn again, still on their own regions
+        a.ex("ArtPad:WorldMapRedraw(true)")
+        check(a.ev("REGIONS(37)") == first, f"{label}: a redraw gives every stroke back its own regions")
+        map_open(a)   # (closing the map put the tools away)
+        map_drag(a, zig(0.5))
+        check(a.ev("MAP_N(37)") == 5, "a fifth stroke")
+        a.ex("ArtPad:WorldMapUndo()")
+        check(a.ev("REGIONS(37)") == first, f"{label}: undoing a stroke leaves the others where they were")
+        # Erase one, draw a new one: the new one isn't put on regions older than the rest
+        a.ex("CLICK(ArtPad_MapTool_eraser)")
+        map_drag(a, [(0.3, 0.3), (0.301, 0.3), (0.302, 0.3)])
+        a.ex("CLICK(ArtPad_MapTool_pen)")
+        map_drag(a, zig(0.6))
+        check(a.ev("MADE_IN_ORDER(37)"), f"{label}: a new stroke doesn't land on an erased stroke's older regions")
+        # A different map and back: drawn from scratch, oldest regions first
+        a.ex("WorldMapFrame:SetMapID(84)")
+        a.ex("WorldMapFrame:SetMapID(37)")
+        check(a.ev("MADE_IN_ORDER(37)"), f"{label}: drawn from scratch, regions are handed out oldest first")
+        check(not any(".lua:" in m for m in a.chat()), "no errors")
+
+
 def test_hide_button():
     w = World()
     a = w.add("Alice")
