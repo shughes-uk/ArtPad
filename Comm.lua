@@ -136,6 +136,7 @@ function ArtPad:SetupComm()
 	self.syncBuffer = {}
 	self.outQueue = {}
 	self.laserLast = {}
+	self.lastHeard, self.clearedUpTo = {}, {} -- see "After a clear" below
 	self:RegisterComm(self.livePrefix, "OnLiveMessage")
 	self:RegisterComm(self.syncPrefix, "OnSyncMessage")
 	self:RegisterComm(self.versionPrefix, "OnVersionMessage")
@@ -692,12 +693,64 @@ end
 function ArtPad:ClearForEveryone()
 	if not self.loopback then
 		self:ClearCanvas()
+		self:MarkCleared()
 	end
 	self:DropUnsentDrawing()
 	self:QueueCommand("X()")
 end
 
 --[[ Receiving ]]
+
+--[[ After a clear
+
+	A clear doesn't stop what is already on its way. Points of a stroke someone is drawing,
+	sent before the clear reached them, can arrive after it (the clearer empties their own
+	canvas at once, before the clear has even gone out) and would bring back a piece of the
+	cleared stroke that nobody else keeps: its author restarts the stroke after the clear.
+	So a clear remembers, for each author, the newest item heard of from them, and later
+	updates for items up to that one are dropped. An author's item ids count up (a session
+	tag, then a counter) and their messages go out in that order, so one mark per author
+	covers every item of theirs from before the clear, whatever order updates arrive in,
+	and nothing grows with the number of items or clears.
+]]
+
+local function SplitLocalId(lid)
+	local tag, n = lid:match("^(.*)%.(%d+)$")
+	return tag, tonumber(n)
+end
+
+function ArtPad:HeardItem(author, lid)
+	local tag, n = SplitLocalId(lid)
+	if not n then return end
+	local last = self.lastHeard[author]
+	if last and last.tag == tag then
+		if n > last.n then last.n = n end
+	else
+		self.lastHeard[author] = { tag = tag, n = n }
+	end
+end
+
+-- The canvas has just been cleared for everyone: everything heard of so far is gone.
+function ArtPad:MarkCleared()
+	for author, last in pairs(self.lastHeard) do
+		self.clearedUpTo[author] = { tag = last.tag, n = last.n }
+	end
+end
+
+-- Is this item of `author`'s one from before the last clear?
+function ArtPad:ClearedEarlier(author, lid)
+	local mark = self.clearedUpTo[author]
+	if not mark then return false end
+	local tag, n = SplitLocalId(lid)
+	return tag == mark.tag and n ~= nil and n <= mark.n
+end
+
+-- A live item update to apply, unless it is for an item cleared since.
+function ArtPad:FreshItem(author, lid)
+	if self:ClearedEarlier(author, lid) then return false end
+	self:HeardItem(author, lid)
+	return true
+end
 
 local STROKE_HEADER = "^([^,]+),(%d+)," .. NUM .. "," .. NUM .. "," .. NUM .. "," .. NUM .. "," .. NUM .. ",([01])$"
 local TEXT_PATTERN = "^([^,]+)," .. NUM .. "," .. NUM .. "," .. NUM .. "," .. NUM .. "," .. NUM .. "," .. NUM .. "," .. NUM .. ";(.*)$"
@@ -727,7 +780,7 @@ function ArtPad:ApplyLive(msg, author, isReplay, anonymous)
 		local head, pts = body:match("^([^;]*);(.*)$")
 		if not head then return end
 		local lid, start, r, g, b, a, w, smooth = head:match(STROKE_HEADER)
-		if not lid then return end
+		if not lid or not self:FreshItem(author, lid) then return end
 		local xs, ys = self.DecodePoints(pts)
 		if not xs then return end
 		local s = self:GetStroke(author .. ":" .. lid, author,
@@ -769,7 +822,7 @@ function ArtPad:ApplyLive(msg, author, isReplay, anonymous)
 		self:ApplyErase(hits)
 	elseif kind == "T" then
 		local lid, x, y, r, g, b, a, size, text = body:match(TEXT_PATTERN)
-		if lid and text ~= "" then
+		if lid and text ~= "" and self:FreshItem(author, lid) then
 			self:AddText(author .. ":" .. lid, author, tonumber(x), tonumber(y), text,
 				{ r = tonumber(r), g = tonumber(g), b = tonumber(b), a = tonumber(a) }, size)
 			if showTag then
@@ -780,7 +833,7 @@ function ArtPad:ApplyLive(msg, author, isReplay, anonymous)
 		end
 	elseif kind == "M" then
 		local lid, key, x, y, size = body:match(STAMP_PATTERN)
-		if lid then
+		if lid and self:FreshItem(author, lid) then
 			x, y = tonumber(x), tonumber(y)
 			self:AddStamp(author .. ":" .. lid, author, key, x, y, tonumber(size))
 			if showTag then
@@ -831,6 +884,7 @@ function ArtPad:ApplyLive(msg, author, isReplay, anonymous)
 		self:RemoveItem(author .. ":" .. body)
 	elseif kind == "X" then
 		self:ClearCanvas()
+		self:MarkCleared()
 		-- Someone cleared: what we had drawn but not sent is gone here, so it must not go out
 		-- afterwards. A stroke still under the pen starts afresh from where the pen is now,
 		-- with the same beginning (and an undo step) for everyone.

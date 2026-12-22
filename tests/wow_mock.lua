@@ -91,6 +91,7 @@ function methods:IsVisible()
 	return true
 end
 function methods:GetParent() return self._parent end
+function methods:SetParent(p) self._parent = p end
 function methods:SetScale(s) self._scale = s end
 function methods:GetScale() return self._scale end
 function methods:GetEffectiveScale() return self._scale end

@@ -409,7 +409,10 @@ ArtPad.slashCommands = {
 	toggle = function(self) self:Toggle() end,
 	clear = function(self)
 		self:Quietly(self.ClearCanvas)
-		self.canvasModified = 0 -- local only: must not beat anyone's copy
+		-- Local only: this is no longer the shared canvas, so it must not beat anyone's copy,
+		-- now or once strokes received since have stamped it (see Changed), nor be offered.
+		self.canvasModified = 0
+		self.copyComplete = false
 		self:Message("cleared your local canvas (others keep theirs).")
 	end,
 	undo = function(self) self:Undo() end,

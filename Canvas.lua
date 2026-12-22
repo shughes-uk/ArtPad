@@ -122,24 +122,80 @@ end
 ArtPad.PointSegDist = PointSegDist
 ArtPad.SegSegDist = SegSegDist
 
---[[ Draw layer ]]
+--[[ Draw layers ]]
 
--- Everything drawn on the canvas lives on one child frame of it. (Spreading regions over
--- several frames was tried against the client's ~16384-quad limit and measured to make no
--- difference - the limit is shared - while it did let a newer stroke land on a lower frame
--- than an older one once regions were reused.)
-function ArtPad:DrawLayer()
-	local layers = self.drawLayers
-	if not layers then
-		local layer = CreateFrame("Frame", nil, self.mainFrame)
-		layer:SetAllPoints(self.mainFrame)
-		layer:SetFrameLevel(self.mainFrame:GetFrameLevel() + 1)
-		layer.regions = 0
-		layers = { layer }
-		self.drawLayers = layers
+-- Within one frame, layer and sublevel the client does not draw regions in the order they were
+-- made or shown: it draws one colour (or texture file) at a time, in an order of its own.
+-- Measured from screenshots: crossing lines came out right for one order of drawing and
+-- wrong for the other, for every pair of colours. Only frame levels are certain, so:
+--   - a stroke goes on a frame above every stroke before it, together with its round caps;
+--   - strokes of the very same colour that follow each other share a frame (there is no
+--     telling which of them is on top), so drawing on in one colour costs nothing;
+--   - text and markers have a frame of their own above all strokes (DrawLayer).
+-- Levels run out: at MAX_DEPTH the frames in use are numbered afresh, and if there are still
+-- too many, the oldest share the bottom level (they may then swap among themselves).
+local MAX_DEPTH, KEEP_DEPTH = 900, 700
+ArtPad.MAX_DEPTH = MAX_DEPTH
+ArtPad.TEXT_DEPTH = 950 -- the previews and cursor are at 1000 (UI.lua)
+ArtPad.ABOVE_CANVAS = 1010 -- added to the level of whatever floats over the canvas
+
+local strokeLayers, freeLayers = {}, {} -- in use, bottom to top; and spare
+ArtPad.strokeLayers = strokeLayers
+
+local function CanvasFrame(self, depth)
+	local layer = CreateFrame("Frame", nil, self.mainFrame)
+	layer:SetAllPoints(self.mainFrame)
+	layer:SetFrameLevel(self.mainFrame:GetFrameLevel() + depth)
+	return layer
+end
+
+local function SetDepth(self, layer, depth)
+	if layer.depth == depth then return end
+	layer.depth = depth
+	layer:SetFrameLevel(self.mainFrame:GetFrameLevel() + depth)
+end
+
+-- Puts a stroke on top of all others: gives it the layer its lines and caps go on.
+function ArtPad:TakeLayer(s)
+	local top = strokeLayers[#strokeLayers]
+	if top and top.r == s.r and top.g == s.g and top.b == s.b and top.a == s.a then
+		top.strokes = top.strokes + 1
+		s.layer = top
+		return
 	end
-	layers[1].regions = layers[1].regions + 1
-	return layers[1]
+	if top and top.depth >= MAX_DEPTH then
+		local under = math_max(0, #strokeLayers - KEEP_DEPTH)
+		for i, layer in ipairs(strokeLayers) do SetDepth(self, layer, math_max(1, i - under)) end
+	end
+	local layer = tremove(freeLayers) or CanvasFrame(self, 1)
+	SetDepth(self, layer, (top and top.depth or 0) + 1)
+	layer.r, layer.g, layer.b, layer.a = s.r, s.g, s.b, s.a
+	layer.strokes = 1
+	layer:Show()
+	tinsert(strokeLayers, layer)
+	s.layer = layer
+end
+
+local function LeaveLayer(s)
+	local layer = s.layer
+	if not layer then return end
+	s.layer = nil
+	layer.strokes = layer.strokes - 1
+	if layer.strokes > 0 then return end
+	for i = #strokeLayers, 1, -1 do
+		if strokeLayers[i] == layer then
+			tremove(strokeLayers, i)
+			break
+		end
+	end
+	layer:Hide()
+	tinsert(freeLayers, layer)
+end
+
+-- The frame for text and markers.
+function ArtPad:DrawLayer()
+	if not self.textLayer then self.textLayer = CanvasFrame(self, self.TEXT_DEPTH) end
+	return self.textLayer
 end
 
 -- /ap stats: what the canvas holds versus what is actually on screen, for tracking down
@@ -163,11 +219,12 @@ function ArtPad:PrintStats()
 	self:Message(("items %d (strokes %d, other %d), points %d, segments %d, lines shown %d / hidden %d, in use %d, quads %d%s")
 		:format(#self.items, strokes, other, points, segs, shownLines, hiddenLines, self.linesInUse, self.quadsInUse,
 			self.coarse and " (simplified)" or ""))
-	local layers = {}
-	for i, layer in ipairs(self.drawLayers or {}) do
-		layers[i] = ("%d:%d%s a%.2f"):format(i, layer.regions, layer:IsVisible() and "" or " HIDDEN", layer:GetEffectiveAlpha())
+	local top, hidden = strokeLayers[#strokeLayers], 0
+	for _, layer in ipairs(strokeLayers) do
+		if not layer:IsVisible() then hidden = hidden + 1 end
 	end
-	self:Message("layers " .. (#layers > 0 and table.concat(layers, ", ") or "none"))
+	self:Message(("stroke layers %d (%d hidden, %d spare), top depth %d of %d")
+		:format(#strokeLayers, hidden, #freeLayers, top and top.depth or 0, MAX_DEPTH))
 	local f, v = self.mainFrame, self.view or {}
 	self:Message(("canvas shown %s, alpha %.2f, scale %.3f, offset %s,%s; queue %d; loopback %s; sync %s; me %s")
 		:format(tostring(f:IsVisible()), f:GetEffectiveAlpha(), f:GetScale(), tostring(v[2]), tostring(v[3]),
@@ -183,7 +240,15 @@ function ArtPad:WarnFull()
 	if self.Notify then self:Notify("The canvas is full.", "warn") end
 end
 
-function ArtPad:AcquireLine()
+-- A line or cap for a stroke, on the stroke's own layer (spare ones move there).
+local function OnLayer(region, layer)
+	if region.layer ~= layer then
+		region.layer = layer
+		region:SetParent(layer)
+	end
+end
+
+function ArtPad:AcquireLine(s)
 	if self.quadsInUse >= self.lineCap then
 		self.starved = true -- something exists that isn't drawn: retried when space frees up
 		self:WarnFull()
@@ -192,26 +257,30 @@ function ArtPad:AcquireLine()
 	self.linesInUse = self.linesInUse + 1
 	local line = tremove(linePool)
 	if not line then
-		line = self:DrawLayer():CreateLine(nil, "ARTWORK")
+		line = s.layer:CreateLine(nil, "ARTWORK")
+		line.layer = s.layer
 		-- Unsnapped lines look smoother when zoomed in (where the client supports it).
 		if line.SetSnapToPixelGrid then line:SetSnapToPixelGrid(false) end
 		if line.SetTexelSnappingBias then line:SetTexelSnappingBias(0) end
 	end
+	OnLayer(line, s.layer)
 	Use(line, 1)
 	line:Show()
 	return line
 end
 
-function ArtPad:AcquireDot()
+function ArtPad:AcquireDot(s)
 	if self.quadsInUse >= self.lineCap then
 		self.starved = true
 		return nil
 	end
 	local dot = tremove(dotPool)
 	if not dot then
-		dot = self:DrawLayer():CreateTexture(nil, "ARTWORK", nil, 1)
+		dot = s.layer:CreateTexture(nil, "ARTWORK", nil, 1)
+		dot.layer = s.layer
 		dot:SetTexture(self.MEDIA .. "dot")
 	end
+	OnLayer(dot, s.layer)
 	Use(dot, 1)
 	dot:Show()
 	return dot
@@ -318,6 +387,7 @@ function ArtPad:GetStroke(id, author, color, w, smooth)
 	}
 	self.itemsById[id] = s
 	tinsert(self.items, s)
+	self:TakeLayer(s) -- now, not when it is first drawn: strokes are stacked in the order of items
 	self:Changed()
 	return s
 end
@@ -376,7 +446,7 @@ function ArtPad:RenderSegment(s, i)
 	for k = 1, count do
 		local line = pieces[k]
 		if not line then
-			line = self:AcquireLine()
+			line = self:AcquireLine(s)
 			if not line then
 				count = k - 1
 				break
@@ -426,7 +496,7 @@ function ArtPad:UpdateDot(s, i)
 	local dot = s.dots[i]
 	if want then
 		if not dot then
-			dot = self:AcquireDot()
+			dot = self:AcquireDot(s)
 			if not dot then return end -- canvas full: a missing cap is the least of it
 			s.dots[i] = dot
 		end
@@ -616,6 +686,7 @@ local function ReleaseItem(item)
 		for _, dot in pairs(item.dots) do Release(dotPool, dot) end
 		wipe(item.segs)
 		wipe(item.dots)
+		LeaveLayer(item)
 	elseif item.kind == "M" then
 		if item.tex then Release(stampPool, item.tex) end
 		item.tex = nil
@@ -685,8 +756,8 @@ end
 
 -- Clears the drawings (the backdrop map stays).
 function ArtPad:ClearCanvas()
-	for _, item in ipairs(self.items) do
-		ReleaseItem(item)
+	for i = #self.items, 1, -1 do -- (from the top: the layers come off the end of their list)
+		ReleaseItem(self.items[i])
 	end
 	wipe(self.items)
 	wipe(self.itemsById)

@@ -1031,7 +1031,7 @@ end
 local MAP_PREFIX, COPY_PREFIX = "ArtPadMap1", "ArtPadMapC1"
 local ASK_EVERY = 60 -- seconds before the same map is asked about again
 local ASK_DWELL = 0.6 -- seconds a map must stay on show before it is asked about
-local ASK_COLLECT = 1.5 -- seconds to wait for offers
+local ASK_COLLECT = 2.5 -- seconds to wait for offers (as long as the canvas sync waits: a round trip can take 1.6)
 local COPY_WAIT = 45 -- seconds to wait for a copy that was offered
 local MAX_STROKES, MAX_POINTS, MAX_MAPS = 1500, 1500, 400 -- what is accepted from others
 local BATCH = 40 -- strokes per message when a backlog is published

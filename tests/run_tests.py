@@ -1385,16 +1385,129 @@ def test_window_fits_the_controls():
     check(a.ev("ArtPad.window:GetHeight()") == a.ev("ArtPad.minHeight"), "resizing can't go below that")
 
 
-def test_one_draw_layer_under_the_overlay():
-    # Spreading regions over several frames was measured to make no difference to the client's
-    # limit, and let newer strokes land beneath older ones: everything is on one layer.
+# What the client does with regions of one frame level is its own business (see Canvas.lua, Draw
+# layers), so the tests hold ArtPad to levels: LEVELS() is each stroke's, checked against the
+# frame every line and cap of it is really on.
+LEVELS = """
+    function LEVELS()
+        local out = {}
+        for i, item in ipairs(ArtPad.items) do
+            if item.kind == "S" then
+                local level = item.layer:GetFrameLevel()
+                local function On(region)
+                    assert(region:GetParent() == item.layer, "a region of stroke " .. i .. " is on another's layer")
+                    assert(region:IsVisible(), "a region of stroke " .. i .. " is hidden")
+                end
+                for _, pieces in pairs(item.segs) do for _, l in ipairs(pieces) do On(l) end end
+                for _, dot in pairs(item.dots) do On(dot) end
+                out[#out + 1] = level
+            end
+        end
+        return table.concat(out, " ")
+    end
+    function COLOUR(i) ArtPad:SetColor((i % 7) / 7, (i % 5) / 5, (i % 3) / 3, 1) end
+"""
+
+
+def stroke_levels(c):
+    return [int(float(v)) for v in c.ev("LEVELS()").split()]
+
+
+def rising(levels):
+    return all(x < y for x, y in zip(levels, levels[1:]))
+
+
+def test_newer_strokes_are_above_older_ones():
+    w = World()
+    a, b = w.add("Alice"), w.add("Bob")
+    settle(w)
+    for c in (a, b):
+        c.ex(LEVELS)
+        c.ex("ArtPad.window:Show()")
+    for i in range(6):
+        a.ex(f"COLOUR({i})")
+        a.stroke(line(100, 100 + 40 * i, 600, 400 - 40 * i))
+    w.pump(3)
+    for c in (a, b):
+        levels = stroke_levels(c)
+        check(len(levels) == 6 and rising(levels), f"{c.name}: each colour is above the one before: {levels}")
+    # An erased and an undone stroke's lines are used again, by strokes that belong on top
+    a.stroke([(100, 100), (102, 101)], button="erase")
+    a.ex("ArtPad:Undo()")
+    for i in range(6, 10):
+        a.ex(f"COLOUR({i})")
+        a.stroke(line(100, 100 + 40 * i, 600, 400 - 20 * i))
+    w.pump(3)
+    for c in (a, b):
+        check(rising(stroke_levels(c)), f"{c.name}: and still are when lines are used again: {stroke_levels(c)}")
+    # Cleared: everything is spare, and used again
+    frames = a.ev("#ArtPad.strokeLayers")
+    a.ex("ArtPad:ClearCanvas()")
+    check(a.ev("#ArtPad.strokeLayers") == 0 and frames > 0, "no layer in use on an empty canvas")
+    for i in range(4):
+        a.ex(f"COLOUR({3 - i})")
+        a.stroke(line(100, 100 + 40 * i, 600, 400 - 40 * i))
+    levels = stroke_levels(a)
+    check(rising(levels), f"after a clear: {levels}")
+    check(levels[0] == a.ev("ArtPad.mainFrame:GetFrameLevel()") + 1, "from the bottom again")
+    check(not any(".lua:" in m for c in (a, b) for m in c.chat()), "no errors")
+
+
+def test_strokes_of_one_colour_share_a_layer():
     w = World()
     a = w.add("Alice")
-    pts = [(100 + (i % 2) * 3000, 100 + i * 0.4) for i in range(3000)]
-    a.stroke(pts)
-    check(a.ev("#ArtPad.drawLayers") == 1, "one draw layer however much is drawn")
-    check(a.ev("ArtPad.overlay:GetFrameLevel()") > a.ev("ArtPad.drawLayers[1]:GetFrameLevel()"),
-          "previews and cursor stay above the drawing")
+    a.ex(LEVELS)
+    a.ex("ArtPad.window:Show(); COLOUR(1)")
+    for i in range(5):
+        a.stroke(line(100, 100 + 40 * i, 600, 100 + 40 * i))
+    check(a.ev("#ArtPad.strokeLayers") == 1, "drawing on in one colour makes no more frames")
+    a.ex("COLOUR(2)")
+    a.stroke(line(100, 100, 600, 500))
+    a.ex("COLOUR(1)")
+    a.stroke(line(100, 500, 600, 100))
+    levels = stroke_levels(a)
+    check(levels[:5] == [levels[0]] * 5 and rising(levels[4:]), f"the first colour again goes on top, not back down: {levels}")
+    a.ex("ArtPad:Undo(); ArtPad:Undo(); ArtPad:Undo()")
+    check(a.ev("#ArtPad.strokeLayers") == 1 and len(stroke_levels(a)) == 4, "a shared layer stays while a stroke is on it")
+
+
+def test_stroke_layers_stay_under_the_overlay():
+    w = World()
+    a = w.add("Alice")
+    a.ex(LEVELS)
+    a.ex("ArtPad.window:Show()")
+    a.ex('''
+        function MANY(from, to)
+            for i = from, to do
+                local s = ArtPad:GetStroke("x:" .. i, "x", { r = (i % 97) / 97, g = (i % 89) / 89, b = 0, a = 1 }, 5)
+                ArtPad:SetStrokePoint(s, 1, 100, 100); ArtPad:SetStrokePoint(s, 2, 300, 100 + i % 500)
+            end
+        end
+        MANY(1, 899)
+        ArtPad:AddText("x:t", "x", 10, 10, "hello", { r = 1, g = 1, b = 1, a = 1 })
+        ArtPad:AddStamp("x:m", "x", "r1", 50, 50, 40)
+    ''')
+    check(rising(stroke_levels(a)), "899 colours, each above the last")
+    a.ex("MANY(900, 2500)")
+    levels = stroke_levels(a)
+    base = a.ev("ArtPad.mainFrame:GetFrameLevel()")
+    check(levels == sorted(levels), "past the limit nothing is out of order")
+    check(rising(levels[-600:]), "and the newest are still each above the last")
+    check(levels[0] == base + 1 and levels[-1] <= base + 900, f"within the limit: {levels[0]} to {levels[-1]}")
+    text = a.ev('ArtPad.itemsById["x:t"].fs:GetParent():GetFrameLevel()')
+    stamp = a.ev('ArtPad.itemsById["x:m"].tex:GetParent():GetFrameLevel()')
+    overlay = a.ev("ArtPad.overlay:GetFrameLevel()")
+    check(levels[-1] < text and text == stamp and text < overlay, "text and markers above the strokes, previews and cursor above those")
+    for name in ("ArtPad_Zoom", "ArtPad_Toast", "ArtPad_EmptyHint", "ArtPad_LoadingCard", "ArtPad_MarkerPicker",
+                 "ArtPad_SharingPopover", "ArtPad_ClearConfirm", "ArtPad_TextInput"):
+        check(a.ev(f"{name}:GetFrameLevel()") > overlay, f"{name} floats over the canvas")
+    # Erasing leaves gaps in the numbering, which are taken up when it runs out
+    a.ex("for i = 1, 2500 do if i % 5 > 0 then ArtPad:RemoveItem('x:' .. i) end end; MANY(3001, 3350)")
+    levels = stroke_levels(a)
+    check(len(levels) == 850 and levels == sorted(levels) and rising(levels[-350:]), "after erasing most of them")
+    a.ex("ArtPad:PrintStats(); ArtPad:ClearCanvas()")
+    check(a.ev("#ArtPad.strokeLayers") == 0 and a.ev("ArtPad.linesInUse") == 0, "a clear frees every layer")
+    check(not any(".lua:" in m for m in a.chat()), "no errors")
 
 
 def test_line_budget():
@@ -1591,6 +1704,32 @@ def test_newest_copy_wins():
     w.move(b, *INN)
     w.pump(15)
     check(b.items() == 0, f"a clear isn't undone by an older copy ({b.items()} items came back)")
+
+
+def test_bench_strokes():
+    w = World()
+    a, b = w.add("Alice"), w.add("Bob")
+    settle(w)
+    a.ex("""
+        CVARS, SHOTS = { screenshotFormat = "jpeg" }, {}
+        C_CVar = { GetCVar = function(k) return CVARS[k] end, SetCVar = function(k, v) CVARS[k] = v end }
+        function Screenshot() table.insert(SHOTS, CVARS.screenshotFormat .. " " .. #ArtPad.bench.strokes .. " " .. tostring(ArtPad.window:IsShown())) end
+        ArtPad.window:Show()
+        ArtPad:SetView(1.5, -300, -200)
+        VIEW = table.concat(ArtPad.view, " ")
+        ArtPad.OnSlashCommand('bench strokes')
+    """)
+    w.pump(40)
+    chat = "\n".join(a.chat())
+    check(a.ev("table.concat(SHOTS, ', ')") == "tga 360 true, tga 360 true, tga 360 true", f"three pictures: {a.ev('table.concat(SHOTS, [[, ]])')}")
+    check("strokes finished" in chat and "(900 layers" in chat and "(1 layers" in chat, f"to its end: {chat}")
+    check(a.ev("CVARS.screenshotFormat") == "jpeg", "the picture format is put back")
+    check(a.ev("table.concat(ArtPad.view, ' ') == VIEW"), "and the view")
+    check(a.ev("ArtPad_Zoom:GetAlpha()") == 1 and a.ev("ArtPad.linesInUse") == 0 and a.ev("#ArtPad.strokeLayers") == 0, "nothing is left")
+    check(a.items() == 0 and b.items() == 0, "nothing becomes a canvas item or reaches anyone")
+    check(a.ev("#ArtPad_Settings.Bench") == 6, "the timings are kept")
+    a.ex("ArtPad.OnSlashCommand('bench clear')")
+    check(a.ev("ArtPad_Settings.Bench") is None, "until the bench is cleared")
 
 
 def test_bench_mapshot():
@@ -2244,6 +2383,38 @@ def test_fragment_copy_never_wins():
     check(d.items() == 6, f"a newcomer takes the full copy, not the cleared one ({d.items()} items)")
 
 
+def test_local_clear_leaves_a_fragment_copy():
+    """After a local-only clear, a stroke received later doesn't make that copy the newest."""
+    w = World()
+    a, b = w.add("Alice"), w.add("Bob")
+    settle(w)
+    for i in range(6):
+        a.stroke(line(100, 100 + i * 60, 700, 100 + i * 60))
+    w.pump(8)
+    b.ex("ArtPad.OnSlashCommand('clear')")
+    w.pump(2)
+    # Bob's connection lags: Alice's next stroke reaches him a few seconds after she drew it
+    held = []
+    b.deliver = lambda *m: held.append(m)
+    a.stroke(line(100, 1000, 700, 1000))
+    w.pump(1)
+    del b.deliver
+    w.pump(2)
+    check(held, "Alice's stroke was held back from Bob")
+    for m in held:
+        b.deliver(*m)
+    check(b.items() == 1 and a.items() == 7, f"Bob has one stroke, Alice all seven ({b.items()}, {a.items()})")
+    d = w.add("Dana")
+    w.pump(40)
+    check(d.items() == 7 and d.signature() == a.signature(),
+          f"a newcomer takes the full copy, not the cleared one with a stroke since ({d.items()} items)")
+    # Bob's own drawing still reaches everyone
+    b.stroke(line(100, 1200, 700, 1200))
+    w.pump(3)
+    check(a.items() == 8 and d.items() == 8, f"Bob's stroke is shared ({a.items()}, {d.items()})")
+    check(a.signature() == d.signature(), "Alice and Dana hold the same canvas")
+
+
 def test_places_keep_their_drawings():
     INN = (0.438, 0.659)
     AWAY = (0.438 + 300 / 3470.84, 0.659)
@@ -2627,6 +2798,55 @@ def test_map_and_clear_races():
     a.g.PEN_UP()
     w.pump(0.5)
     check(b.ev("#ArtPad.laserLines") > 0, "an open one does")
+
+
+def test_late_updates_after_a_clear():
+    """Updates of a stroke that were on their way when the canvas was cleared don't bring a piece of it back."""
+    w = World()
+    a, b, c = w.add("Alice"), w.add("Bob"), w.add("Cat")
+    settle(w)
+    a.ex("ArtPad.window:Show()")
+    a.g.PEN_DOWN(100, 300)
+    for i in range(1, 8):
+        a.g.PEN_MOVE(100 + i * 60, 300 + (i % 2) * 40)
+        w.pump(0.2)
+    w.pump(1)
+    check(b.items() == 1 and c.items() == 1, "Bob and Cat see the stroke being drawn")
+    b.ex("ArtPad:ClearForEveryone()")
+    check(b.items() == 0, "Bob's canvas is cleared at once")
+    # Alice draws on and sends before Bob's clear reaches her; those points arrive after it
+    for i in range(8, 11):
+        a.g.PEN_MOVE(100 + i * 60, 300 + (i % 2) * 40)
+    a.ex("ArtPad:FlushOutbox()")
+    late = [m for m in a.drain() if m[0] == a.ev("ArtPad.livePrefix")]
+    check(any(m[1].startswith("S(") for m in late), f"Alice sent more of her stroke ({late})")
+    w.pump(1)  # Bob's clear goes out and reaches Alice and Cat
+    check(a.items() == 0 and c.items() == 0, "the clear reaches Alice and Cat")
+    for x in (b, c):
+        for prefix, msg, chan, _ in late:
+            x.deliver(prefix, msg, chan, f"Alice-{REALM}")
+    check(b.items() == 0 and c.items() == 0,
+          f"late points of the cleared stroke are ignored (Bob {b.items()}, Cat {c.items()})")
+    # Alice carries on: the stroke restarts after the clear and reaches everyone whole
+    for i in range(11, 16):
+        a.g.PEN_MOVE(100 + i * 60, 300 + (i % 2) * 40)
+        w.pump(0.2)
+    a.g.PEN_UP()
+    w.pump(6)
+    all_equal(w)
+    check(a.items() == 1 and a.ev("ArtPad:HasUndo()"), "the restarted stroke is whole, shared and undoable")
+    # Another clear and the same again: one mark per author, however many strokes and clears
+    for _ in range(3):
+        a.stroke(line(100, 500, 700, 500))
+        w.pump(2)
+        c.ex("ArtPad:ClearForEveryone()")
+        w.pump(2)
+    marks = int(b.ev("(function() local n = 0 for _ in pairs(ArtPad.clearedUpTo) do n = n + 1 end return n end)()"))
+    check(marks <= 2, f"what a clear remembers doesn't pile up ({marks} entries)")
+    a.stroke(line(100, 700, 700, 700))
+    w.pump(3)
+    all_equal(w)
+    check(b.items() == 1, "a stroke drawn after the clears still arrives")
 
 
 def test_sync_ids_differ_between_players():
@@ -3477,6 +3697,36 @@ def test_world_map_copy_keeps_our_order():
     a.ex("ArtPad.worldMapDraw.asked = {}; ArtPad:WorldMapAsk()")
     w.pump(6)
     check(a.ev("REDRAWN") == 0 and order(a) == after, f"and a copy with nothing new in it changes nothing ({a.ev('REDRAWN')} redraws)")
+    check(not any(".lua:" in m for m in a.chat() + b.chat()), "no errors")
+
+
+def test_world_map_slow_offer_is_collected():
+    """An offer that takes about two seconds to come back (a slow round trip) still fetches the map."""
+    w = World()
+    a, b = w.add("Alice"), w.add("Bob")
+    settle(w)
+    b.ex("local all = ArtPad_Settings.MapDrawings or {}; ArtPad_Settings.MapDrawings = all; "
+         "all[37] = { t = GetServerTime(), { id = 'bbbbbb.1', r = 1, g = 1, b = 1, a = 1, w = 0.004, p = { 0.1, 0.9, 0.2, 0.92, 0.3, 0.9 } } }")
+    # Alice's connection lags: Bob's offers reach her 1.9 seconds after he sends them
+    late, deliver = [], a.deliver
+
+    def lagging(prefix, msg, dist, sender):
+        if prefix == "ArtPadMap1" and msg.startswith("H:"):
+            late.append((w.now + 1.9, (prefix, msg, dist, sender)))
+        else:
+            deliver(prefix, msg, dist, sender)
+    a.deliver = lagging
+    map_open(a, tools=False)
+    offered = None
+    for _ in range(200):
+        w.pump(0.05)
+        for item in [x for x in late if x[0] <= w.now + 1e-9]:
+            late.remove(item)
+            deliver(*item[1])
+            offered = w.now - a.ev('ArtPad.worldMapDraw.asked["GUILD:37"]')
+    del a.deliver
+    check(offered is not None and 1.5 < offered < 2.5, f"Bob's offer reached Alice between 1.5 and 2.5 s after she asked ({offered})")
+    check(a.ev("MAP_N(37)") == 1, f"and Alice fetched his drawing ({a.ev('MAP_N(37)')} strokes)")
     check(not any(".lua:" in m for m in a.chat() + b.chat()), "no errors")
 
 

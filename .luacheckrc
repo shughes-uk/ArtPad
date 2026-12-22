@@ -27,7 +27,7 @@ globals = {
 read_globals = {
 	"LibStub",
 	"C_AddOns", "GetAddOnMetadata",
-	"C_Timer", "C_GuildInfo", "GuildRoster",
+	"C_Timer", "C_CVar", "Screenshot", "C_GuildInfo", "GuildRoster",
 	"CreateFrame", "UIParent", "DEFAULT_CHAT_FRAME",
 	"GameTooltip", "GameTooltip_Hide",
 	"OpacitySliderFrame",

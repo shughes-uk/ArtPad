@@ -7,6 +7,8 @@
 	/ap bench tex <n> [per]      the same with plain textures, to see if the limit is lines-only
 	/ap bench more <n>           add n more of the last kind, continuing the same grid
 	/ap bench scribble <points>  a random scribble through the real stroke renderer
+	/ap bench strokes            does a newer stroke cover an older one, and what do many colours
+	                             cost? Takes three screenshots and prints frame times (half a minute)
 	/ap bench nolimit            toggle ArtPad's own line budget/cap (to reproduce the bug)
 	/ap bench clear              hide everything the benchmarks made
 	/ap bench                    print what's up
@@ -86,6 +88,7 @@ function ArtPad:BenchScribble(points)
 	}
 	bench.strokes = bench.strokes or {}
 	table.insert(bench.strokes, s)
+	self:TakeLayer(s)
 	local x, y, angle = self.canvasSize.X / 2, self.canvasSize.Y / 2, 0
 	self:Quietly(function() -- not a change to the shared canvas
 	for i = 1, points do
@@ -100,6 +103,158 @@ function ArtPad:BenchScribble(points)
 			self.coarse and ", simplified" or ""))
 end
 
+-- A straight-edged stroke through the real renderer, not an item of the canvas.
+local function BenchStroke(self, c, w, points)
+	bench.strokes = bench.strokes or {}
+	local s = {
+		id = "bench:" .. (#bench.strokes + 1), kind = "S", author = "bench",
+		r = c[1], g = c[2], b = c[3], a = 1, w = w, smooth = false,
+		px = {}, py = {}, n = 0, dead = {}, segs = {}, dots = {},
+		minX = math.huge, minY = math.huge, maxX = -math.huge, maxY = -math.huge,
+	}
+	table.insert(bench.strokes, s)
+	self:TakeLayer(s)
+	for i = 1, #points, 2 do self:SetStrokePoint(s, (i + 1) / 2, points[i], points[i + 1]) end
+end
+
+-- Every pair of the ten palette colours, one cell each (older: row, newer: column). Left in the
+-- cell they cross; right, the newer runs over the round end of the older.
+function ArtPad:BenchPairs(backwards)
+	local cw, ch, n = self.canvasSize.X / 10, self.canvasSize.Y / 10, 100
+	self:Quietly(function()
+		for k = 1, n do
+			local at = backwards and n - k or k - 1
+			local row, col = math.floor(at / 10), at % 10
+			if row ~= col then
+				local older, newer = self.SWATCHES[row + 1], self.SWATCHES[col + 1]
+				local x, y = (col + 0.5) * cw, (row + 0.5) * ch
+				BenchStroke(self, older, 40, { x - 160, y, x - 20, y })
+				BenchStroke(self, older, 40, { x + 90, y - 70, x + 90, y })
+				BenchStroke(self, newer, 40, { x - 90, y - 70, x - 90, y + 70 })
+				BenchStroke(self, newer, 40, { x + 20, y + 10, x + 160, y + 10 })
+			end
+		end
+	end)
+end
+
+-- 900 strokes of 9 lines and 2 caps, in one colour or in 900.
+function ArtPad:BenchFill(colours)
+	self:Quietly(function()
+		for k = 0, 899 do
+			local x, y, points = (k % 30) * 126 + 20, math.floor(k / 30) * 70 + 40, {}
+			for i = 0, 9 do
+				points[#points + 1] = x + i * 11
+				points[#points + 1] = y + i * (9 - i)
+			end
+			BenchStroke(self, colours and { Hue(k / 900) } or { 1, 0.8, 0.2 }, 6, points)
+		end
+	end)
+end
+
+function ArtPad:BenchStrokes()
+	if bench.running then return end
+	bench.running = true
+	self:BenchClear(true)
+	self.window:Show()
+	local view, format = { self.view[1], self.view[2], self.view[3] }, C_CVar.GetCVar("screenshotFormat")
+	C_CVar.SetCVar("screenshotFormat", "tga")
+	self:FitToView()
+	-- magenta squares in the corners, to find the canvas in the pictures by
+	local marks = CreateFrame("Frame", nil, self.mainFrame)
+	marks:SetFrameLevel(self.mainFrame:GetFrameLevel() + 1005)
+	for i = 0, 3 do
+		local t = marks:CreateTexture(nil, "ARTWORK")
+		t:SetColorTexture(1, 0, 1, 1)
+		t:SetSize(40, 40)
+		t:SetPoint("CENTER", self.mainFrame, "BOTTOMLEFT",
+			i % 2 == 0 and 20 or self.canvasSize.X - 20, i < 2 and 20 or self.canvasSize.Y - 20)
+	end
+	local function Covers(alpha) -- what floats over the canvas, out of the pictures
+		for _, name in ipairs({ "Zoom", "EmptyHint", "Toast", "LoadingCard" }) do _G["ArtPad_" .. name]:SetAlpha(alpha) end
+		if self.textLayer then self.textLayer:SetAlpha(alpha) end
+	end
+
+	local results = {}
+	local function Timed(what, moving, done)
+		local frames, total, worst = 0, 0, 0
+		local t = CreateFrame("Frame")
+		t:SetScript("OnUpdate", function(_, elapsed)
+			frames, total, worst = frames + 1, total + elapsed, math.max(worst, elapsed)
+			if moving then -- (zoomed in a little: a canvas that fits can't be moved)
+				self:SetView(self:FitScale() * (1.6 + 0.3 * math.sin(total * 5)), -900 + 300 * math.sin(total * 6), -400)
+			end
+			if total < 2.5 then return end
+			t:SetScript("OnUpdate", nil)
+			results[#results + 1] = ("%s: %.1f fps, slowest frame %.0f ms"):format(what, frames / total, worst * 1000)
+			done()
+		end)
+	end
+	local function Fill(what, colours)
+		return function(done)
+			local start = debugprofilestop()
+			if colours ~= nil then self:BenchFill(colours) end
+			local took = debugprofilestop() - start
+			self:FitToView()
+			C_Timer.After(1, function()
+				Timed(("%s (%d layers, %d quads, drawn in %.0f ms), still"):format(what, #self.strokeLayers, self.quadsInUse, took), false, function()
+					Timed(what .. ", moving", true, function()
+						self:BenchClear(true)
+						C_Timer.After(0.5, done)
+					end)
+				end)
+			end)
+		end
+	end
+	local function Picture(prepare)
+		return function(done)
+			prepare(function()
+				C_Timer.After(0.5, function()
+					Covers(0)
+					C_Timer.After(0.2, function()
+						Screenshot()
+						C_Timer.After(1, done)
+					end)
+				end)
+			end)
+		end
+	end
+
+	local steps = {
+		Picture(function(go) self:BenchPairs() go() end),
+		Picture(function(go) -- the window closed and opened again
+			self.window:Hide()
+			C_Timer.After(0.5, function() self.window:Show() go() end)
+		end),
+		Picture(function(go) -- the same lines used again, for other strokes
+			self:BenchClear(true)
+			self:BenchPairs(true)
+			go()
+		end),
+		function(done)
+			marks:Hide()
+			self:BenchClear(true)
+			done()
+		end,
+		Fill("nothing added"),
+		Fill("900 strokes, one colour", false),
+		Fill("900 strokes, 900 colours", true),
+	}
+	local at = 0
+	local function Next()
+		at = at + 1
+		if steps[at] then return steps[at](Next) end
+		Covers(1)
+		C_CVar.SetCVar("screenshotFormat", format)
+		self:SetView(view[1], view[2], view[3])
+		bench.running = nil
+		ArtPad_Settings.Bench = results -- (to read from the saved settings; "bench clear" removes it)
+		for _, line in ipairs(results) do self:Message("bench: " .. line) end
+		self:Message("bench: strokes finished")
+	end
+	self:Message("bench: half a minute, hands off please")
+	Next()
+end
+
 function ArtPad:BenchClear(quiet)
 	for _, region in ipairs(bench.regions) do region:Hide() end
 	wipe(bench.regions)
@@ -107,6 +262,7 @@ function ArtPad:BenchClear(quiet)
 	bench.strokes = {}
 	bench.count = 0
 	self:AfterRemoval() -- the real canvas goes back to its normal detail
+	if not quiet then ArtPad_Settings.Bench = nil end
 	if not quiet then self:Message("bench: cleared (/reload for a clean slate)") end
 end
 
@@ -125,6 +281,8 @@ function ArtPad:BenchCommand(arg)
 		self:BenchAdd(a)
 	elseif cmd == "scribble" and a then
 		self:BenchScribble(a)
+	elseif cmd == "strokes" then
+		self:BenchStrokes()
 	elseif cmd == "nolimit" then
 		if self.lineCap == math.huge then
 			self.lineBudget, self.lineCap = self.LINE_BUDGET, self.LINE_CAP
@@ -141,7 +299,7 @@ function ArtPad:BenchCommand(arg)
 		self:BenchClear()
 	else
 		self:BenchReport()
-		self:Message("bench lines|tex <n> [per frame], more <n>, scribble <points>, nolimit, clear, mapshot [area]")
+		self:Message("bench lines|tex <n> [per frame], more <n>, scribble <points>, strokes, nolimit, clear, mapshot [area]")
 	end
 end
 

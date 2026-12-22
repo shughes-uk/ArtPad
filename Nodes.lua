@@ -111,6 +111,8 @@ function ArtPad:SwitchScope()
 	self.offered = {}
 	self.resyncKeep = nil
 	wipe(self.activeArtists or {})
+	wipe(self.lastHeard or {}) -- what was cleared (Comm.lua) belonged to the old audience
+	wipe(self.clearedUpTo or {})
 	if self.SetLauncherActive then self:SetLauncherActive(false) end
 end
 
