@@ -3801,6 +3801,84 @@ def test_world_map_strokes_keep_their_regions():
         check(not any(".lua:" in m for m in a.chat()), "no errors")
 
 
+def test_world_map_order_survives_a_zoom():
+    """Zoomed in, a curve is drawn in more pieces than before. The extra ones go under the strokes
+    drawn after it all the same (10.6.4 put them on top: a word vanished under older scribble)."""
+    w = World()
+    a, b = w.add("Alice", login=False), w.add("Bob", login=False)
+    for c in (a, b):
+        c.ex("BRUSH_FOUND = true")
+        c.login()
+    settle(w)
+    for c in (a, b):
+        c.ex(MAP_SIG)
+        c.ex("""
+            function BURIED()   -- strokes with a piece older than one of a stroke before them; and all pieces
+                local top, bad, n = {}, 0, 0
+                for _, s in ipairs(ArtPad_Settings.MapDrawings[37]) do
+                    local here, wrong = {}, false
+                    for _, r in ipairs(ArtPad.worldMapDraw.linesOf[s] or {}) do
+                        n = n + 1
+                        if r._made < (top[r.ink] or 0) then wrong = true end
+                        here[r.ink] = math.max(here[r.ink] or 0, r._made)
+                    end
+                    for k, v in pairs(here) do top[k] = math.max(top[k] or 0, v) end
+                    if wrong then bad = bad + 1 end
+                end
+                return bad, n
+            end
+            function ZOOM(scale)
+                WorldMapFrame.ScrollContainer.Child:SetScale(scale)
+                WorldMapFrame:OnCanvasScaleChanged()
+            end
+        """)
+        map_open(c)
+    w.pump(3)
+    wave = lambda y: [(0.2 + 0.01 * i, y + 0.05 * math.sin(i / 3)) for i in range(40)]   # (curved: a zigzag's corners stay corners)
+    a.ex("ArtPad:SetColor(1, 0.4, 0.4, 1)")
+    map_drag(a, wave(0.3))
+    map_drag(a, wave(0.32))
+    a.ex("ArtPad:SetColor(1, 0.8, 0.3, 1)")
+    map_drag(a, wave(0.31))
+    bad, pieces = a.ev("BURIED()")
+    check(bad == 0, "as drawn, each stroke lies over the ones before")
+    for scale in (3, 1, 2):
+        a.ex(f"ZOOM({scale})")
+        w.pump(0.5)
+        bad, now = a.ev("BURIED()")
+        check(bad == 0, f"at zoom {scale} each stroke still lies over the ones before ({bad} don't)")
+        if scale == 3:
+            check(now > pieces, f"zoomed in, the curves take more pieces ({pieces}, then {now})")
+
+    # An erased stroke put back goes back under the ones after it
+    a.ex("ZOOM(1)")
+    w.pump(0.5)
+    a.ex("ArtPad.worldMapDraw.history[37] = { { remove = { { stroke = table.remove(ArtPad_Settings.MapDrawings[37], 1), index = 1 } } } }")
+    a.ex("ArtPad:WorldMapRedraw(true)")
+    map_drag(a, wave(0.5))
+    a.ex("table.remove(ArtPad.worldMapDraw.history[37]); ArtPad:WorldMapUndo()")
+    check(a.ev("MAP_N(37)") == 4 and a.ev("BURIED()")[0] == 0, "an erased stroke put back is under the later ones again")
+
+    # Somebody else's stroke arriving while one is under the pen
+    w.pump(3)
+    a.ex("MAP_CURSOR = { 0.2, 0.7 }; CURSOR_X, CURSOR_Y = 200, 468")
+    a.ex("ArtPad_MapInput._scripts.OnMouseDown(ArtPad_MapInput, 'LeftButton')")
+    for i in range(1, 6):
+        a.ex(f"MAP_CURSOR = {{ {0.2 + 0.05 * i}, 0.7 }}; CURSOR_X, CURSOR_Y = {200 + 50 * i}, 468")
+        a.ex("ArtPad_MapInput._scripts.OnUpdate(ArtPad_MapInput, 0.016)")
+    map_drag(b, wave(0.68))
+    w.pump(3)
+    a.ex("ArtPad_MapInput._scripts.OnMouseUp(ArtPad_MapInput, 'LeftButton')")
+    check(a.ev("MAP_N(37)") == 6 and a.ev("BURIED()")[0] == 0, "a stroke finished after another arrived keeps its place under it")
+
+    # Finished strokes leave nothing idle behind
+    for i in range(12):
+        map_drag(a, wave(0.1 + 0.05 * i))
+    idle = a.ev("#ArtPad.worldMapDraw.free.ink + #ArtPad.worldMapDraw.free.edge")
+    check(idle < 150, f"finished strokes keep their pieces instead of leaving them idle ({idle})")
+    check(not any(".lua:" in m for m in a.chat() + b.chat()), "no errors")
+
+
 def test_hide_button():
     w = World()
     a = w.add("Alice")
